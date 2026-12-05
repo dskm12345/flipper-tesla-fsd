@@ -1,0 +1,104 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '0,30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync code, branches and tags with upstream
+        env:
+          UPSTREAM: https://github.com/hypery11/flipper-tesla-fsd.git
+        run: |
+          set -e
+          git config user.name "upstream-sync-bot"
+          git config user.email "actions@github.com"
+          git remote add upstream "$UPSTREAM" 2>/dev/null || git remote set-url upstream "$UPSTREAM"
+          git fetch upstream --tags
+          BRANCH=$(git rev-parse --abbrev-ref HEAD)
+          echo "branch: $BRANCH"
+          if git merge-base --is-ancestor "upstream/$BRANCH" HEAD; then
+            echo "already up to date with upstream/$BRANCH"
+          elif git rebase "upstream/$BRANCH"; then
+            echo "rebased onto upstream/$BRANCH, keeping local workflow commit"
+            git push --force-with-lease origin "$BRANCH" --follow-tags
+          else
+            echo "rebase conflict, fallback to merge commit"
+            git rebase --abort || true
+            git merge --no-edit "upstream/$BRANCH"
+            git push origin "$BRANCH" --follow-tags
+          fi
+          for ref in $(git for-each-ref --format='%(refname:short)' refs/remotes/upstream); do
+            b=${ref#upstream/}
+            [ "$b" = "$BRANCH" ] && continue
+            git push --force origin "$ref:refs/heads/$b"
+          done
+          git push origin --tags
+
+      - name: Mirror releases and firmware assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: hypery11/flipper-tesla-fsd
+          FORK_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$UPSTREAM_REPO/releases?per_page=100" --jq '.[].tag_name' > /tmp/tags.txt
+          while IFS= read -r TAG; do
+            [ -z "$TAG" ] && continue
+            gh api "repos/$UPSTREAM_REPO/releases/tags/$TAG" > /tmp/meta.json
+            title=$(jq -r '.name // .tag_name' /tmp/meta.json)
+            prerelease=$(jq -r '.prerelease' /tmp/meta.json)
+            jq -r '.body // ""' /tmp/meta.json > /tmp/notes.md
+            if [ ! -s /tmp/notes.md ]; then echo "Automated mirror from upstream." > /tmp/notes.md; fi
+            jq -r '.assets[].name' /tmp/meta.json > /tmp/asset_names.txt
+            rm -rf /tmp/up_assets && mkdir -p /tmp/up_assets
+            missing=0
+            if gh release view "$TAG" -R "$FORK_REPO" >/dev/null 2>&1; then
+              echo "release $TAG exists; checking assets"
+              gh api "repos/$FORK_REPO/releases/tags/$TAG" | jq -r '.assets[].name' > /tmp/fork_assets.txt
+              while IFS= read -r A; do
+                [ -z "$A" ] && continue
+                if ! grep -Fxq "$A" /tmp/fork_assets.txt; then
+                  echo "downloading missing asset $A"
+                  gh release download "$TAG" -R "$UPSTREAM_REPO" -p "$A" -D /tmp/up_assets
+                  missing=1
+                fi
+              done < /tmp/asset_names.txt
+              if [ "$missing" -eq 1 ]; then
+                while IFS= read -r A; do
+                  [ -z "$A" ] && continue
+                  [ -f "/tmp/up_assets/$A" ] || continue
+                  gh release upload "$TAG" "/tmp/up_assets/$A" -R "$FORK_REPO" --clobber
+                done < /tmp/asset_names.txt
+              fi
+            else
+              echo "creating release $TAG"
+              while IFS= read -r A; do
+                [ -z "$A" ] && continue
+                gh release download "$TAG" -R "$UPSTREAM_REPO" -p "$A" -D /tmp/up_assets
+              done < /tmp/asset_names.txt
+              flags=(--title "$title" --notes-file /tmp/notes.md)
+              if [ "$prerelease" = "true" ]; then flags+=(--prerelease); fi
+              files=()
+              while IFS= read -r A; do
+                [ -z "$A" ] && continue
+                files+=("/tmp/up_assets/$A")
+              done < /tmp/asset_names.txt
+              if [ ${#files[@]} -gt 0 ]; then
+                gh release create "$TAG" "${files[@]}" -R "$FORK_REPO" "${flags[@]}"
+              else
+                gh release create "$TAG" -R "$FORK_REPO" "${flags[@]}"
+              fi
+            fi
+          done < /tmp/tags.txt
