@@ -7,8 +7,7 @@ on:
 
 permissions:
   contents: write
-  workflows: write
-
+  
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -33,14 +32,14 @@ jobs:
             echo "already up to date with upstream/$BRANCH"
           elif git rebase "upstream/$BRANCH"; then
             echo "rebased onto upstream/$BRANCH, keeping local workflow commit"
-            git push --force-with-lease origin "$BRANCH" --follow-tags
+            git push --force-with-lease origin "$BRANCH"
           else
             echo "rebase conflict, fallback to merge commit"
             git rebase --abort || true
             git merge --no-edit "upstream/$BRANCH"
-            git push origin "$BRANCH" --follow-tags
+            git push origin "$BRANCH"
           fi
-          git push origin --tags
+          git push origin --tags || true
 
       - name: Mirror releases and firmware assets
         env:
